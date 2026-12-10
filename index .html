@@ -1,0 +1,277 @@
+<!doctype html>
+<html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><style>body{margin:0}[hidden]{display:none!important}</style></head><body>
+<title>シフト付箋カメラ</title>
+<meta name="claude:search" content="横長のシフト表で自分の1行を撮り、日ごとの画像付箋にする試作。大きなボタンだけで使う高齢者向けのカメラ画面。">
+<meta name="claude:viewport-fit-sides" content="cover">
+<style>
+/* 1画面1操作:撮る → 確かめる → 付箋 */
+:root{--bg:#fff;--fg:#17222a;--accent:#0b5c8a;--on:#fff;--note:#fff3a8;--noteink:#222;--line:#8a98a3}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#10171c;--fg:#eef3f6;--accent:#7cc6ee;--on:#06202e;color-scheme:dark}}
+:root[data-theme="dark"]{--bg:#10171c;--fg:#eef3f6;--accent:#7cc6ee;--on:#06202e;color-scheme:dark}
+body{background:var(--bg);color:var(--fg);font:20px/1.5 system-ui,sans-serif}
+main{max-width:1000px;margin:0 auto;padding-block:12px 24px;padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px));display:flex;flex-direction:column;gap:12px}
+section{display:flex;flex-direction:column;gap:12px}
+p{margin:0;text-align:center;font-weight:700}
+button,.big{font:700 24px system-ui,sans-serif;min-height:64px;padding:8px 16px;border-radius:12px;border:3px solid var(--accent);background:transparent;color:var(--accent);cursor:pointer;display:flex;align-items:center;justify-content:center}
+.main{background:var(--accent);color:var(--on)}
+.big input{position:absolute;opacity:0;width:1px;height:1px}
+.row{display:flex;gap:12px;align-items:center;justify-content:center}.row>*{flex:1}
+.month button{flex:0 0 72px}.month p{font-size:26px}
+.stage{position:relative;overflow:hidden;background:#000;height:min(55vh,420px);border-radius:8px;touch-action:none}
+video{width:100%;height:100%;object-fit:contain}
+#photo{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none}
+#frame{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);border:3px solid #ffd400;box-shadow:0 0 0 2000px #0007;pointer-events:none;box-sizing:content-box}
+#shutter{align-self:center;width:96px;height:96px;border-radius:50%;background:var(--accent);border:8px double var(--on)}
+#strip{overflow-x:auto;border:2px solid var(--line);border-radius:8px;background:#fff}
+#strip img{display:block;width:1400px;max-width:none}
+.ends>div{text-align:center}.ends img{width:80px;border:2px solid var(--line)}
+.chg{background:#c2410c;color:#fff;font-size:16px;margin-block:4px}
+#notes{display:grid;grid-template-columns:repeat(auto-fill,minmax(96px,1fr));gap:10px}
+.note{background:var(--note);color:var(--noteink);padding:6px;text-align:center;font-weight:700;box-shadow:0 2px 4px #0004}
+.note img{width:100%;background:#fff}
+@media (orientation:landscape) and (max-height:600px){
+main{padding-block:4px;max-width:none}
+#shoot.live{display:grid;grid-template-columns:1fr 96px;grid-template-areas:"month month" "stage shutter";gap:6px;align-items:center}
+#shoot.live .month{grid-area:month}#shoot.live #stage{grid-area:stage;height:calc(100vh - 70px);height:calc(100dvh - 70px)}
+#shoot.live #shutter{grid-area:shutter;justify-self:center;width:88px;height:88px}
+#shoot.live #guide{display:none}#shoot.live video{object-fit:cover}
+.month button{min-height:48px;flex-basis:64px}.month p{font-size:20px}
+}
+#shutter:disabled{opacity:.4}
+</style>
+<main>
+<section id="shoot">
+<div class="row month"><button id="prev" aria-label="前の月">◀</button><p id="month"></p><button id="next" aria-label="次の月">▶</button></div>
+<p id="guide"></p>
+<div class="stage" id="stage" hidden><video id="video" playsinline muted hidden></video><img id="photo" alt="撮った写真" hidden><div id="frame"></div></div>
+<button id="shutter" aria-label="写真を撮る" hidden></button>
+<div class="row" id="zoom" hidden><button id="small">小さく</button><button id="large">大きく</button></div>
+<button class="main" id="fit" hidden>ここで決める</button>
+<label class="big main" id="take" hidden><span>写真を撮る</span><input id="file" type="file" accept="image/*" capture="environment"></label>
+</section>
+<section id="check" hidden>
+<p>1日と月末の欄は合っていますか?</p>
+<div id="strip"><img id="preview" alt="切り出した自分の行"></div>
+<div class="row ends"><div><p>1日</p><img id="first" alt="1日の欄"></div><div><p id="lastday"></p><img id="last" alt="月末の欄"></div></div>
+<p id="warn" hidden>表の線がうまく見つかりません。撮り直すと正確になります。</p>
+<button class="main" id="ok">これで付箋にする</button>
+<button id="retry">撮り直す</button>
+</section>
+<section id="done" hidden>
+<p id="title"></p>
+<div id="notes"></div>
+<button id="again">もう一度撮る</button>
+</section>
+</main>
+<script>
+(()=>{
+// 表の線を見つけて、日ごとの欄の位置を決める。F は枠の位置(画像内の座標)
+function darkMap(c){
+  const w=c.width,h=c.height,d=c.getContext("2d").getImageData(0,0,w,h).data;
+  const g=new Float32Array(w*h),sum=new Float64Array((w+1)*(h+1)),m=new Uint8Array(w*h),R=24;
+  for(let y=0;y<h;y++){let row=0;for(let x=0;x<w;x++){const i=y*w+x;g[i]=.3*d[i*4]+.59*d[i*4+1]+.11*d[i*4+2];row+=g[i];sum[(y+1)*(w+1)+x+1]=sum[y*(w+1)+x+1]+row}}
+  for(let y=0;y<h;y++)for(let x=0;x<w;x++){
+    const a=Math.max(0,x-R),b=Math.min(w,x+R),t=Math.max(0,y-R),u=Math.min(h,y+R);
+    const mean=(sum[u*(w+1)+b]-sum[t*(w+1)+b]-sum[u*(w+1)+a]+sum[t*(w+1)+a])/((b-a)*(u-t));
+    m[y*w+x]=g[y*w+x]<mean*.85?1:0;
+  }
+  return m;
+}
+// 傾き:横線がいちばんそろう角度
+function skew(m,w,h){
+  let best=0,top=-1;
+  for(let a=-4;a<=4;a+=.2){
+    const k=Math.tan(a*Math.PI/180),p=new Float64Array(h);
+    for(let y=0;y<h;y++)for(let x=0;x<w;x+=3){if(!m[y*w+x])continue;const v=Math.round(y-(x-w/2)*k);if(v>=0&&v<h)p[v]++}
+    let s=0;for(const v of p)s+=v*v;if(s>top){top=s;best=a}
+  }
+  return best;
+}
+function peaks(p,min){
+  const out=[];let from=-1;
+  for(let i=0;i<=p.length;i++){
+    if(i<p.length&&p[i]>min){if(from<0)from=i}else if(from>=0){out.push({a:from,b:i,c:(from+i)/2});from=-1}
+  }
+  return out;
+}
+function findGrid(canvas,F,n){
+  const w=canvas.width,h=canvas.height,pitch=F.w/n;
+  const a=skew(darkMap(canvas),w,h),c=document.createElement("canvas");c.width=w;c.height=h;
+  const g=c.getContext("2d",{willReadFrequently:true});g.fillStyle="#fff";g.fillRect(0,0,w,h);
+  g.translate(w/2,h/2);g.rotate(-a*Math.PI/180);g.drawImage(canvas,-w/2,-h/2);g.setTransform(1,0,0,1,0,0);
+  const m=darkMap(c);
+  const rows=new Float64Array(h);
+  for(let y=0;y<h;y++){let s=0;for(let x=Math.round(F.x);x<F.x+F.w;x++)s+=m[y*w+x]||0;rows[y]=s/F.w}
+  const hl=peaks(rows,.45),want=F.y+F.h*.25;
+  let band=null;
+  for(let i=0;i+1<hl.length;i++){
+    const t=hl[i].b,u=hl[i+1].a,size=u-t;
+    if(size<pitch*.45||size>pitch*1.6)continue;
+    const far=Math.abs((t+u)/2-want);
+    if(far<F.h*.6&&(!band||far<band.far))band={t,u,far,next:hl[i+2]?hl[i+2].a:null,line:hl[i+1].b};
+  }
+  const found=!!band;
+  if(!band)band={t:F.y,u:F.y+F.h/2,line:F.y+F.h/2,next:F.y+F.h};
+  const cols=new Float64Array(w),y0=Math.round(band.t),y1=Math.round(band.u);
+  for(let x=0;x<w;x++){let s=0;for(let y=y0;y<y1;y++)s+=m[y*w+x]||0;cols[x]=s/Math.max(1,y1-y0)}
+  const near=(x,r)=>{let v=0,at=x;for(let i=Math.round(x-r);i<=x+r;i++)if(cols[i]>v){v=cols[i];at=i}return{v,at}};
+  // 線の並びがいちばん合う開始位置と間隔(枠から半マス以内。日がずれないように)
+  let best={s:-1e9,x:F.x,p:pitch};
+  for(let p=pitch*.9;p<=pitch*1.1;p+=pitch*.005)for(let x=F.x-pitch*.5;x<=F.x+pitch*.5;x+=2){
+    let s=0;for(let i=0;i<=n;i++)s+=near(x+i*p,2).v;
+    s-=(Math.abs(x-F.x)+Math.abs(x+n*p-F.x-F.w))/pitch;
+    if(s>best.s)best={s,x,p};
+  }
+  let hit=0;
+  const snap=Array.from({length:n+1},(_,i)=>{const q=near(best.x+i*best.p,best.p*.18);if(q.v>.6){hit++;return q.at}return null});
+  const known=snap.map((v,i)=>v===null?-1:i).filter(i=>i>=0);
+  const xs=snap.map((v,i)=>{
+    if(v!==null)return v;if(!known.length)return best.x+i*best.p;
+    const l=known.filter(k=>k<i).pop(),r=known.find(k=>k>i);
+    if(l!==undefined&&r!==undefined)return snap[l]+(snap[r]-snap[l])*(i-l)/(r-l);
+    const k=l??r;return snap[k]+(i-k)*best.p;
+  });
+  // 2段目に書き込みがある日
+  const t2=Math.round(band.line),u2=Math.round(band.next??band.line+(band.u-band.t));
+  const changed=xs.slice(0,n).map((x,i)=>{
+    const pad=(xs[i+1]-x)*.18,py=(u2-t2)*.18;let s=0,all=0;
+    for(let y=Math.round(t2+py);y<u2-py;y++)for(let v=Math.round(x+pad);v<xs[i+1]-pad;v++){s+=m[y*w+v]||0;all++}
+    return all>0&&s/all>.03;
+  });
+  return{canvas:c,xs,top:band.t,bottom:band.u,top2:t2,bottom2:u2,changed,ok:found&&hit>(n+1)*.6};
+}
+
+const $=id=>document.getElementById(id),RATIO=18,WD="日月火水木金土";
+const now=new Date();let ym=new Date(now.getFullYear(),now.getMonth(),1),stream=null,live=false,pos={x:0,y:0,s:1},grid=null;
+const days=()=>new Date(ym.getFullYear(),ym.getMonth()+1,0).getDate();
+function label(){
+  $("month").textContent=`${ym.getMonth()+1}月のシフト`;
+  $("guide").textContent=`黄色の枠の上半分に自分の行を合わせてください(左端が1日、右端が${days()}日)`;
+  layout();
+}
+// 日の区切り線を枠に出す
+function frameSize(w){
+  const f=$("frame");f.style.width=w+"px";f.style.height=w/RATIO+"px";
+  f.style.background=`linear-gradient(transparent calc(50% - 1px),#ffd400 0 50%,transparent 0),repeating-linear-gradient(90deg,#ffd400 0 1px,transparent 1px ${w/days()}px)`;
+}
+function layout(){
+  const st=$("stage"),v=$("video");if(st.hidden)return;
+  if(live){if(!v.videoWidth)return;frameSize(Math.min(st.clientWidth,v.videoWidth*scaleOf())*.96);
+    if(innerHeight>innerWidth)$("guide").textContent="スマホを横向きにしてください";else $("guide").textContent="";}
+  else frameSize(st.clientWidth*.94);
+}
+function scaleOf(){
+  const st=$("stage"),v=$("video"),fit=getComputedStyle(v).objectFit==="cover"?Math.max:Math.min;
+  return fit(st.clientWidth/v.videoWidth,st.clientHeight/v.videoHeight);
+}
+function view(name){for(const id of ["shoot","check","done"])$(id).hidden=id!==name;scrollTo(0,0)}
+function stop(){stream?.getTracks().forEach(t=>t.stop());stream=null}
+async function start(){
+  view("shoot");stop();live=false;$("shoot").classList.remove("live");$("shutter").disabled=false;
+  for(const id of ["stage","video","photo","shutter","zoom","fit","take"])$(id).hidden=true;
+  if(!window.claude&&navigator.mediaDevices?.getUserMedia){
+    try{
+      stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:"environment"},width:{ideal:3840},height:{ideal:2160}}});
+      live=true;$("shoot").classList.add("live");$("stage").hidden=$("video").hidden=$("shutter").hidden=false;
+      $("video").srcObject=stream;await $("video").play();label();return;
+    }catch{stop();live=false;$("shoot").classList.remove("live");$("stage").hidden=$("video").hidden=$("shutter").hidden=true}
+  }
+  $("take").hidden=false;label();
+}
+function cut(source,x,y,w,h){
+  const n=days(),mx=w/n,my=h*.6,k=2000/w;
+  const c=document.createElement("canvas");c.width=Math.round((w+2*mx)*k);c.height=Math.round((h+2*my)*k);
+  const g=c.getContext("2d",{willReadFrequently:true});g.fillStyle="#fff";g.fillRect(0,0,c.width,c.height);g.imageSmoothingQuality="high";
+  g.drawImage(source,x-mx,y-my,w+2*mx,h+2*my,0,0,c.width,c.height);
+  grid=findGrid(c,{x:mx*k,y:my*k,w:2000,h:h*k},n);
+  $("preview").src=part(grid.xs[0],grid.top,grid.xs[n],grid.bottom2);
+  $("first").src=part(grid.xs[0],grid.top,grid.xs[1],grid.bottom);
+  $("last").src=part(grid.xs[n-1],grid.top,grid.xs[n],grid.bottom);
+  $("lastday").textContent=n+"日";
+  $("warn").hidden=grid.ok;stop();view("check");
+}
+const part=(x0,y0,x1,y1)=>{
+  const c=document.createElement("canvas");c.width=Math.max(1,Math.round(x1-x0));c.height=Math.max(1,Math.round(y1-y0));
+  c.getContext("2d").drawImage(grid.canvas,x0,y0,x1-x0,y1-y0,0,0,c.width,c.height);return c.toDataURL("image/png");
+};
+const apply=()=>$("photo").style.transform=`translate(${pos.x}px,${pos.y}px) scale(${pos.s})`;
+function zoom(k){
+  const cx=$("stage").clientWidth/2,cy=$("stage").clientHeight/2;
+  const s=Math.max(.02,Math.min(8,pos.s*k)),r=s/pos.s;
+  pos={x:cx-(cx-pos.x)*r,y:cy-(cy-pos.y)*r,s};apply();
+}
+$("file").onchange=e=>{
+  const f=e.target.files[0];e.target.value="";if(!f)return;
+  const url=URL.createObjectURL(f),im=$("photo");
+  im.onload=()=>{
+    URL.revokeObjectURL(url);
+    $("stage").hidden=im.hidden=$("zoom").hidden=$("fit").hidden=false;$("take").hidden=false;
+    $("take").classList.remove("main");$("take").firstChild.textContent="撮り直す";
+    const st=$("stage"),s=st.clientWidth/im.naturalWidth;
+    pos={x:0,y:(st.clientHeight-im.naturalHeight*s)/2,s};apply();layout();
+    $("guide").textContent="写真を指で動かして、黄色の枠の上半分に自分の行を合わせてください";
+  };
+  im.onerror=()=>{URL.revokeObjectURL(url);$("guide").textContent="写真を開けませんでした。もう一度撮ってください。"};
+  im.src=url;
+};
+const pts=new Map();
+const gap=()=>{const[a,b]=[...pts.values()];return Math.hypot(a.x-b.x,a.y-b.y)};
+$("stage").onpointerdown=e=>{if(live)return;pts.set(e.pointerId,{x:e.clientX,y:e.clientY});$("stage").setPointerCapture(e.pointerId)};
+$("stage").onpointermove=e=>{
+  const p=pts.get(e.pointerId);if(!p)return;
+  const before=pts.size===2?gap():0,dx=e.clientX-p.x,dy=e.clientY-p.y;
+  pts.set(e.pointerId,{x:e.clientX,y:e.clientY});
+  if(pts.size===2){if(before)zoom(gap()/before)}else{pos.x+=dx;pos.y+=dy;apply()}
+};
+$("stage").onpointerup=$("stage").onpointercancel=e=>pts.delete(e.pointerId);
+$("small").onclick=()=>zoom(1/1.15);$("large").onclick=()=>zoom(1.15);
+$("fit").onclick=()=>{
+  const st=$("stage"),w=st.clientWidth*.94,h=w/RATIO;
+  cut($("photo"),((st.clientWidth-w)/2-pos.x)/pos.s,((st.clientHeight-h)/2-pos.y)/pos.s,w/pos.s,h/pos.s);
+};
+// 輪郭がくっきりしているほど大きい値
+function sharpness(src){
+  const c=document.createElement("canvas");c.width=1000;c.height=Math.max(3,Math.round(1000*src.height/src.width));
+  const g=c.getContext("2d",{willReadFrequently:true});g.drawImage(src,0,0,c.width,c.height);
+  const d=g.getImageData(0,0,c.width,c.height).data,w=c.width,at=i=>d[i*4+1];let sum=0;
+  for(let y=1;y<c.height-1;y++)for(let x=1;x<w-1;x++){const i=y*w+x,l=4*at(i)-at(i-1)-at(i+1)-at(i-w)-at(i+w);sum+=l*l}
+  return sum;
+}
+// 何枚か続けて撮り、いちばんブレの少ない1枚を使う
+$("shutter").onclick=async()=>{
+  const v=$("video");if(!v.videoWidth)return;
+  $("shutter").disabled=true;
+  const w=parseFloat($("frame").style.width)/scaleOf(),h=w/RATIO,mx=w/days(),my=h*.6;
+  let best=null,top=-1;
+  for(let i=0;i<10;i++){
+    const c=document.createElement("canvas");c.width=Math.round(w+2*mx);c.height=Math.round(h+2*my);
+    const g=c.getContext("2d");g.fillStyle="#fff";g.fillRect(0,0,c.width,c.height);
+    g.drawImage(v,(v.videoWidth-w)/2-mx,(v.videoHeight-h)/2-my,w+2*mx,h+2*my,0,0,c.width,c.height);
+    const q=sharpness(c);if(q>top){top=q;best=c}
+    await new Promise(r=>setTimeout(r,90));
+  }
+  cut(best,mx,my,w,h);
+};
+$("ok").onclick=()=>{
+  const n=days(),{xs,top,bottom,top2,bottom2,changed}=grid;
+  $("notes").replaceChildren(...Array.from({length:n},(_,i)=>{
+    const day=`${i+1}日(${WD[new Date(ym.getFullYear(),ym.getMonth(),i+1).getDay()]})`;
+    const d=document.createElement("div"),img=document.createElement("img"),t=document.createElement("div");
+    d.className="note";t.textContent=day;img.src=part(xs[i],top,xs[i+1],bottom);img.alt=day+"の欄";d.append(t,img);
+    if(changed[i]){
+      const u=document.createElement("div"),two=document.createElement("img");
+      u.className="chg";u.textContent="変更あり?";two.src=part(xs[i],top2,xs[i+1],bottom2);two.alt=day+"の下の段";d.append(u,two);
+    }
+    return d;
+  }));
+  $("title").textContent=`${ym.getMonth()+1}月の付箋ができました`;view("done");
+};
+const retake=()=>{$("take").classList.add("main");$("take").firstChild.textContent="写真を撮る";$("photo").removeAttribute("src");start()};
+$("retry").onclick=$("again").onclick=retake;
+$("prev").onclick=()=>{ym=new Date(ym.getFullYear(),ym.getMonth()-1,1);label()};
+$("next").onclick=()=>{ym=new Date(ym.getFullYear(),ym.getMonth()+1,1);label()};
+$("video").onloadedmetadata=layout;addEventListener("resize",layout);
+start();
+})();
+</script>
+</body></html>
