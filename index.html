@@ -23,7 +23,9 @@ video{width:100%;height:100%;object-fit:contain}
 #frame{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);border:3px solid #ffd400;box-shadow:0 0 0 2000px #0007;pointer-events:none;box-sizing:content-box}
 #shutter{align-self:center;width:96px;height:96px;border-radius:50%;background:var(--accent);border:8px double var(--on)}
 #strip{overflow-x:auto;border:2px solid var(--line);border-radius:8px;background:#fff}
-#strip img{display:block;width:1200px;max-width:none}
+#strip img{display:block;width:1400px;max-width:none}
+.ends>div{text-align:center}.ends img{width:80px;border:2px solid var(--line)}
+.chg{background:#c2410c;color:#fff;font-size:16px;margin-block:4px}
 #notes{display:grid;grid-template-columns:repeat(auto-fill,minmax(96px,1fr));gap:10px}
 .note{background:var(--note);color:var(--noteink);padding:6px;text-align:center;font-weight:700;box-shadow:0 2px 4px #0004}
 .note img{width:100%;background:#fff}
@@ -39,8 +41,10 @@ video{width:100%;height:100%;object-fit:contain}
 <label class="big main" id="take" hidden><span>写真を撮る</span><input id="file" type="file" accept="image/*" capture="environment"></label>
 </section>
 <section id="check" hidden>
-<p>自分の行が写っていますか?</p>
+<p>1日と月末の欄は合っていますか?</p>
 <div id="strip"><img id="preview" alt="切り出した自分の行"></div>
+<div class="row ends"><div><p>1日</p><img id="first" alt="1日の欄"></div><div><p id="lastday"></p><img id="last" alt="月末の欄"></div></div>
+<p id="warn" hidden>表の線がうまく見つかりません。撮り直すと正確になります。</p>
 <button class="main" id="ok">これで付箋にする</button>
 <button id="retry">撮り直す</button>
 </section>
@@ -52,18 +56,87 @@ video{width:100%;height:100%;object-fit:contain}
 </main>
 <script>
 (()=>{
-const $=id=>document.getElementById(id),WIDTH=1200,RATIO=18,WD="日月火水木金土";
-const now=new Date();let ym=new Date(now.getFullYear(),now.getMonth(),1),stream=null,live=false,pos={x:0,y:0,s:1},strip=null;
+// 表の線を見つけて、日ごとの欄の位置を決める。F は枠の位置(画像内の座標)
+function darkMap(c){
+  const w=c.width,h=c.height,d=c.getContext("2d").getImageData(0,0,w,h).data;
+  const g=new Float32Array(w*h),sum=new Float64Array((w+1)*(h+1)),m=new Uint8Array(w*h),R=24;
+  for(let y=0;y<h;y++){let row=0;for(let x=0;x<w;x++){const i=y*w+x;g[i]=.3*d[i*4]+.59*d[i*4+1]+.11*d[i*4+2];row+=g[i];sum[(y+1)*(w+1)+x+1]=sum[y*(w+1)+x+1]+row}}
+  for(let y=0;y<h;y++)for(let x=0;x<w;x++){
+    const a=Math.max(0,x-R),b=Math.min(w,x+R),t=Math.max(0,y-R),u=Math.min(h,y+R);
+    const mean=(sum[u*(w+1)+b]-sum[t*(w+1)+b]-sum[u*(w+1)+a]+sum[t*(w+1)+a])/((b-a)*(u-t));
+    m[y*w+x]=g[y*w+x]<mean*.85?1:0;
+  }
+  return m;
+}
+// 傾き:横線がいちばんそろう角度
+function skew(m,w,h){
+  let best=0,top=-1;
+  for(let a=-4;a<=4;a+=.2){
+    const k=Math.tan(a*Math.PI/180),p=new Float64Array(h);
+    for(let y=0;y<h;y++)for(let x=0;x<w;x+=3){if(!m[y*w+x])continue;const v=Math.round(y-(x-w/2)*k);if(v>=0&&v<h)p[v]++}
+    let s=0;for(const v of p)s+=v*v;if(s>top){top=s;best=a}
+  }
+  return best;
+}
+function peaks(p,min){
+  const out=[];let from=-1;
+  for(let i=0;i<=p.length;i++){
+    if(i<p.length&&p[i]>min){if(from<0)from=i}else if(from>=0){out.push({a:from,b:i,c:(from+i)/2});from=-1}
+  }
+  return out;
+}
+function findGrid(canvas,F,n){
+  const w=canvas.width,h=canvas.height,pitch=F.w/n;
+  const a=skew(darkMap(canvas),w,h),c=document.createElement("canvas");c.width=w;c.height=h;
+  const g=c.getContext("2d",{willReadFrequently:true});g.fillStyle="#fff";g.fillRect(0,0,w,h);
+  g.translate(w/2,h/2);g.rotate(-a*Math.PI/180);g.drawImage(canvas,-w/2,-h/2);g.setTransform(1,0,0,1,0,0);
+  const m=darkMap(c);
+  const rows=new Float64Array(h);
+  for(let y=0;y<h;y++){let s=0;for(let x=Math.round(F.x);x<F.x+F.w;x++)s+=m[y*w+x]||0;rows[y]=s/F.w}
+  const hl=peaks(rows,.45),want=F.y+F.h*.25;
+  let band=null;
+  for(let i=0;i+1<hl.length;i++){
+    const t=hl[i].b,u=hl[i+1].a,size=u-t;
+    if(size<pitch*.45||size>pitch*1.6)continue;
+    const far=Math.abs((t+u)/2-want);
+    if(far<F.h*.6&&(!band||far<band.far))band={t,u,far,next:hl[i+2]?hl[i+2].a:null,line:hl[i+1].b};
+  }
+  const found=!!band;
+  if(!band)band={t:F.y,u:F.y+F.h/2,line:F.y+F.h/2,next:F.y+F.h};
+  const cols=new Float64Array(w),y0=Math.round(band.t),y1=Math.round(band.u);
+  for(let x=0;x<w;x++){let s=0;for(let y=y0;y<y1;y++)s+=m[y*w+x]||0;cols[x]=s/Math.max(1,y1-y0)}
+  const near=(x,r)=>{let v=0,at=x;for(let i=Math.round(x-r);i<=x+r;i++)if(cols[i]>v){v=cols[i];at=i}return{v,at}};
+  // 線の並びがいちばん合う開始位置と間隔(枠から半マス以内。日がずれないように)
+  let best={s:-1e9,x:F.x,p:pitch};
+  for(let p=pitch*.9;p<=pitch*1.1;p+=pitch*.005)for(let x=F.x-pitch*.5;x<=F.x+pitch*.5;x+=2){
+    let s=0;for(let i=0;i<=n;i++)s+=near(x+i*p,2).v;
+    s-=(Math.abs(x-F.x)+Math.abs(x+n*p-F.x-F.w))/pitch;
+    if(s>best.s)best={s,x,p};
+  }
+  let hit=0;
+  const xs=Array.from({length:n+1},(_,i)=>{const e=best.x+i*best.p,q=near(e,best.p*.18);if(q.v>.6){hit++;return q.at}return e});
+  // 2段目に書き込みがある日
+  const t2=Math.round(band.line),u2=Math.round(band.next??band.line+(band.u-band.t));
+  const changed=xs.slice(0,n).map((x,i)=>{
+    const pad=(xs[i+1]-x)*.18,py=(u2-t2)*.18;let s=0,all=0;
+    for(let y=Math.round(t2+py);y<u2-py;y++)for(let v=Math.round(x+pad);v<xs[i+1]-pad;v++){s+=m[y*w+v]||0;all++}
+    return all>0&&s/all>.03;
+  });
+  return{canvas:c,xs,top:band.t,bottom:band.u,top2:t2,bottom2:u2,changed,ok:found&&hit>(n+1)*.6};
+}
+
+const $=id=>document.getElementById(id),RATIO=18,WD="日月火水木金土";
+const now=new Date();let ym=new Date(now.getFullYear(),now.getMonth(),1),stream=null,live=false,pos={x:0,y:0,s:1},grid=null;
 const days=()=>new Date(ym.getFullYear(),ym.getMonth()+1,0).getDate();
 function label(){
   $("month").textContent=`${ym.getMonth()+1}月のシフト`;
-  $("guide").textContent=`黄色の枠に自分の1行を合わせてください(左端が1日、右端が${days()}日)`;
+  $("guide").textContent=`黄色の枠の上半分に自分の行を合わせてください(左端が1日、右端が${days()}日)`;
   layout();
 }
 // 日の区切り線を枠に出す
 function frameSize(w){
   const f=$("frame");f.style.width=w+"px";f.style.height=w/RATIO+"px";
-  f.style.background=`repeating-linear-gradient(90deg,#ffd400 0 1px,transparent 1px ${w/days()}px)`;
+  f.style.background=`linear-gradient(transparent calc(50% - 1px),#ffd400 0 50%,transparent 0),repeating-linear-gradient(90deg,#ffd400 0 1px,transparent 1px ${w/days()}px)`;
 }
 function layout(){
   const st=$("stage"),v=$("video");if(st.hidden)return;
@@ -85,11 +158,21 @@ async function start(){
   $("take").hidden=false;label();
 }
 function cut(source,x,y,w,h){
-  const c=document.createElement("canvas");c.width=WIDTH;c.height=Math.round(WIDTH/RATIO);
-  const g=c.getContext("2d");g.fillStyle="#fff";g.fillRect(0,0,c.width,c.height);g.imageSmoothingQuality="high";
-  g.drawImage(source,x,y,w,h,0,0,c.width,c.height);
-  strip=c;$("preview").src=c.toDataURL("image/png");stop();view("check");
+  const n=days(),mx=w/n,my=h*.6,k=2000/w;
+  const c=document.createElement("canvas");c.width=Math.round((w+2*mx)*k);c.height=Math.round((h+2*my)*k);
+  const g=c.getContext("2d",{willReadFrequently:true});g.fillStyle="#fff";g.fillRect(0,0,c.width,c.height);g.imageSmoothingQuality="high";
+  g.drawImage(source,x-mx,y-my,w+2*mx,h+2*my,0,0,c.width,c.height);
+  grid=findGrid(c,{x:mx*k,y:my*k,w:2000,h:h*k},n);
+  $("preview").src=part(grid.xs[0],grid.top,grid.xs[n],grid.bottom2);
+  $("first").src=part(grid.xs[0],grid.top,grid.xs[1],grid.bottom);
+  $("last").src=part(grid.xs[n-1],grid.top,grid.xs[n],grid.bottom);
+  $("lastday").textContent=n+"日";
+  $("warn").hidden=grid.ok;stop();view("check");
 }
+const part=(x0,y0,x1,y1)=>{
+  const c=document.createElement("canvas");c.width=Math.max(1,Math.round(x1-x0));c.height=Math.max(1,Math.round(y1-y0));
+  c.getContext("2d").drawImage(grid.canvas,x0,y0,x1-x0,y1-y0,0,0,c.width,c.height);return c.toDataURL("image/png");
+};
 const apply=()=>$("photo").style.transform=`translate(${pos.x}px,${pos.y}px) scale(${pos.s})`;
 function zoom(k){
   const cx=$("stage").clientWidth/2,cy=$("stage").clientHeight/2;
@@ -105,7 +188,7 @@ $("file").onchange=e=>{
     $("take").classList.remove("main");$("take").firstChild.textContent="撮り直す";
     const st=$("stage"),s=st.clientWidth/im.naturalWidth;
     pos={x:0,y:(st.clientHeight-im.naturalHeight*s)/2,s};apply();layout();
-    $("guide").textContent="写真を指で動かして、黄色の枠に自分の1行を合わせてください";
+    $("guide").textContent="写真を指で動かして、黄色の枠の上半分に自分の行を合わせてください";
   };
   im.onerror=()=>{URL.revokeObjectURL(url);$("guide").textContent="写真を開けませんでした。もう一度撮ってください。"};
   im.src=url;
@@ -130,13 +213,16 @@ $("shutter").onclick=()=>{
   const w=v.videoWidth*.96,h=w/RATIO;cut(v,(v.videoWidth-w)/2,(v.videoHeight-h)/2,w,h);
 };
 $("ok").onclick=()=>{
-  const n=days(),cw=strip.width/n;
+  const n=days(),{xs,top,bottom,top2,bottom2,changed}=grid;
   $("notes").replaceChildren(...Array.from({length:n},(_,i)=>{
-    const c=document.createElement("canvas"),a=Math.round(i*cw),b=Math.round((i+1)*cw);
-    c.width=b-a;c.height=strip.height;c.getContext("2d").drawImage(strip,a,0,c.width,c.height,0,0,c.width,c.height);
-    const d=document.createElement("div"),img=document.createElement("img"),t=document.createElement("div");
     const day=`${i+1}日(${WD[new Date(ym.getFullYear(),ym.getMonth(),i+1).getDay()]})`;
-    d.className="note";t.textContent=day;img.src=c.toDataURL("image/png");img.alt=day+"の欄";d.append(t,img);return d;
+    const d=document.createElement("div"),img=document.createElement("img"),t=document.createElement("div");
+    d.className="note";t.textContent=day;img.src=part(xs[i],top,xs[i+1],bottom);img.alt=day+"の欄";d.append(t,img);
+    if(changed[i]){
+      const u=document.createElement("div"),two=document.createElement("img");
+      u.className="chg";u.textContent="変更あり?";two.src=part(xs[i],top2,xs[i+1],bottom2);two.alt=day+"の下の段";d.append(u,two);
+    }
+    return d;
   }));
   $("title").textContent=`${ym.getMonth()+1}月の付箋ができました`;view("done");
 };
