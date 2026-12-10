@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><style>body{margin:0}[hidden]{display:none!important}</style></head><body>
+<title>シフト付箋カメラ</title>
+<meta name="claude:search" content="横長のシフト表で自分の1行を撮り、日ごとの画像付箋にする試作。大きなボタンだけで使う高齢者向けのカメラ画面。">
+<meta name="claude:viewport-fit-sides" content="cover">
+<style>
+/* 1画面1操作:撮る → 確かめる → 付箋 */
+:root{--bg:#fff;--fg:#17222a;--accent:#0b5c8a;--on:#fff;--note:#fff3a8;--noteink:#222;--line:#8a98a3}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#10171c;--fg:#eef3f6;--accent:#7cc6ee;--on:#06202e;color-scheme:dark}}
+:root[data-theme="dark"]{--bg:#10171c;--fg:#eef3f6;--accent:#7cc6ee;--on:#06202e;color-scheme:dark}
+body{background:var(--bg);color:var(--fg);font:20px/1.5 system-ui,sans-serif}
+main{max-width:1000px;margin:0 auto;padding-block:12px 24px;padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px));display:flex;flex-direction:column;gap:12px}
+section{display:flex;flex-direction:column;gap:12px}
+p{margin:0;text-align:center;font-weight:700}
+button,.big{font:700 24px system-ui,sans-serif;min-height:64px;padding:8px 16px;border-radius:12px;border:3px solid var(--accent);background:transparent;color:var(--accent);cursor:pointer;display:flex;align-items:center;justify-content:center}
+.main{background:var(--accent);color:var(--on)}
+.big input{position:absolute;opacity:0;width:1px;height:1px}
+.row{display:flex;gap:12px;align-items:center;justify-content:center}.row>*{flex:1}
+.month button{flex:0 0 72px}.month p{font-size:26px}
+.stage{position:relative;overflow:hidden;background:#000;height:min(55vh,420px);border-radius:8px;touch-action:none}
+video{width:100%;height:100%;object-fit:contain}
+#photo{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none}
+#frame{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);border:3px solid #ffd400;box-shadow:0 0 0 2000px #0007;pointer-events:none;box-sizing:content-box}
+#shutter{align-self:center;width:96px;height:96px;border-radius:50%;background:var(--accent);border:8px double var(--on)}
+#strip{overflow-x:auto;border:2px solid var(--line);border-radius:8px;background:#fff}
+#strip img{display:block;width:1200px;max-width:none}
+#notes{display:grid;grid-template-columns:repeat(auto-fill,minmax(96px,1fr));gap:10px}
+.note{background:var(--note);color:var(--noteink);padding:6px;text-align:center;font-weight:700;box-shadow:0 2px 4px #0004}
+.note img{width:100%;background:#fff}
+</style>
+<main>
+<section id="shoot">
+<div class="row month"><button id="prev" aria-label="前の月">◀</button><p id="month"></p><button id="next" aria-label="次の月">▶</button></div>
+<p id="guide"></p>
+<div class="stage" id="stage" hidden><video id="video" playsinline muted hidden></video><img id="photo" alt="撮った写真" hidden><div id="frame"></div></div>
+<button id="shutter" aria-label="写真を撮る" hidden></button>
+<div class="row" id="zoom" hidden><button id="small">小さく</button><button id="large">大きく</button></div>
+<button class="main" id="fit" hidden>ここで決める</button>
+<label class="big main" id="take" hidden><span>写真を撮る</span><input id="file" type="file" accept="image/*" capture="environment"></label>
+</section>
+<section id="check" hidden>
+<p>自分の行が写っていますか?</p>
+<div id="strip"><img id="preview" alt="切り出した自分の行"></div>
+<button class="main" id="ok">これで付箋にする</button>
+<button id="retry">撮り直す</button>
+</section>
+<section id="done" hidden>
+<p id="title"></p>
+<div id="notes"></div>
+<button id="again">もう一度撮る</button>
+</section>
+</main>
+<script>
+(()=>{
+const $=id=>document.getElementById(id),WIDTH=1200,RATIO=18,WD="日月火水木金土";
+const now=new Date();let ym=new Date(now.getFullYear(),now.getMonth(),1),stream=null,live=false,pos={x:0,y:0,s:1},strip=null;
+const days=()=>new Date(ym.getFullYear(),ym.getMonth()+1,0).getDate();
+function label(){
+  $("month").textContent=`${ym.getMonth()+1}月のシフト`;
+  $("guide").textContent=`黄色の枠に自分の1行を合わせてください(左端が1日、右端が${days()}日)`;
+  layout();
+}
+// 日の区切り線を枠に出す
+function frameSize(w){
+  const f=$("frame");f.style.width=w+"px";f.style.height=w/RATIO+"px";
+  f.style.background=`repeating-linear-gradient(90deg,#ffd400 0 1px,transparent 1px ${w/days()}px)`;
+}
+function layout(){
+  const st=$("stage"),v=$("video");if(st.hidden)return;
+  if(live){if(!v.videoWidth)return;frameSize(v.videoWidth*Math.min(st.clientWidth/v.videoWidth,st.clientHeight/v.videoHeight)*.96)}
+  else frameSize(st.clientWidth*.94);
+}
+function view(name){for(const id of ["shoot","check","done"])$(id).hidden=id!==name;scrollTo(0,0)}
+function stop(){stream?.getTracks().forEach(t=>t.stop());stream=null}
+async function start(){
+  view("shoot");stop();live=false;
+  for(const id of ["stage","video","photo","shutter","zoom","fit","take"])$(id).hidden=true;
+  if(!window.claude&&navigator.mediaDevices?.getUserMedia){
+    try{
+      stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:"environment"},width:{ideal:3840},height:{ideal:2160}}});
+      live=true;$("stage").hidden=$("video").hidden=$("shutter").hidden=false;
+      $("video").srcObject=stream;await $("video").play();label();return;
+    }catch{stop();live=false;$("stage").hidden=$("video").hidden=$("shutter").hidden=true}
+  }
+  $("take").hidden=false;label();
+}
+function cut(source,x,y,w,h){
+  const c=document.createElement("canvas");c.width=WIDTH;c.height=Math.round(WIDTH/RATIO);
+  const g=c.getContext("2d");g.fillStyle="#fff";g.fillRect(0,0,c.width,c.height);g.imageSmoothingQuality="high";
+  g.drawImage(source,x,y,w,h,0,0,c.width,c.height);
+  strip=c;$("preview").src=c.toDataURL("image/png");stop();view("check");
+}
+const apply=()=>$("photo").style.transform=`translate(${pos.x}px,${pos.y}px) scale(${pos.s})`;
+function zoom(k){
+  const cx=$("stage").clientWidth/2,cy=$("stage").clientHeight/2;
+  const s=Math.max(.02,Math.min(8,pos.s*k)),r=s/pos.s;
+  pos={x:cx-(cx-pos.x)*r,y:cy-(cy-pos.y)*r,s};apply();
+}
+$("file").onchange=e=>{
+  const f=e.target.files[0];e.target.value="";if(!f)return;
+  const url=URL.createObjectURL(f),im=$("photo");
+  im.onload=()=>{
+    URL.revokeObjectURL(url);
+    $("stage").hidden=im.hidden=$("zoom").hidden=$("fit").hidden=false;$("take").hidden=false;
+    $("take").classList.remove("main");$("take").firstChild.textContent="撮り直す";
+    const st=$("stage"),s=st.clientWidth/im.naturalWidth;
+    pos={x:0,y:(st.clientHeight-im.naturalHeight*s)/2,s};apply();layout();
+    $("guide").textContent="写真を指で動かして、黄色の枠に自分の1行を合わせてください";
+  };
+  im.onerror=()=>{URL.revokeObjectURL(url);$("guide").textContent="写真を開けませんでした。もう一度撮ってください。"};
+  im.src=url;
+};
+const pts=new Map();
+const gap=()=>{const[a,b]=[...pts.values()];return Math.hypot(a.x-b.x,a.y-b.y)};
+$("stage").onpointerdown=e=>{if(live)return;pts.set(e.pointerId,{x:e.clientX,y:e.clientY});$("stage").setPointerCapture(e.pointerId)};
+$("stage").onpointermove=e=>{
+  const p=pts.get(e.pointerId);if(!p)return;
+  const before=pts.size===2?gap():0,dx=e.clientX-p.x,dy=e.clientY-p.y;
+  pts.set(e.pointerId,{x:e.clientX,y:e.clientY});
+  if(pts.size===2){if(before)zoom(gap()/before)}else{pos.x+=dx;pos.y+=dy;apply()}
+};
+$("stage").onpointerup=$("stage").onpointercancel=e=>pts.delete(e.pointerId);
+$("small").onclick=()=>zoom(1/1.15);$("large").onclick=()=>zoom(1.15);
+$("fit").onclick=()=>{
+  const st=$("stage"),w=st.clientWidth*.94,h=w/RATIO;
+  cut($("photo"),((st.clientWidth-w)/2-pos.x)/pos.s,((st.clientHeight-h)/2-pos.y)/pos.s,w/pos.s,h/pos.s);
+};
+$("shutter").onclick=()=>{
+  const v=$("video");if(!v.videoWidth)return;
+  const w=v.videoWidth*.96,h=w/RATIO;cut(v,(v.videoWidth-w)/2,(v.videoHeight-h)/2,w,h);
+};
+$("ok").onclick=()=>{
+  const n=days(),cw=strip.width/n;
+  $("notes").replaceChildren(...Array.from({length:n},(_,i)=>{
+    const c=document.createElement("canvas"),a=Math.round(i*cw),b=Math.round((i+1)*cw);
+    c.width=b-a;c.height=strip.height;c.getContext("2d").drawImage(strip,a,0,c.width,c.height,0,0,c.width,c.height);
+    const d=document.createElement("div"),img=document.createElement("img"),t=document.createElement("div");
+    const day=`${i+1}日(${WD[new Date(ym.getFullYear(),ym.getMonth(),i+1).getDay()]})`;
+    d.className="note";t.textContent=day;img.src=c.toDataURL("image/png");img.alt=day+"の欄";d.append(t,img);return d;
+  }));
+  $("title").textContent=`${ym.getMonth()+1}月の付箋ができました`;view("done");
+};
+const retake=()=>{$("take").classList.add("main");$("take").firstChild.textContent="写真を撮る";$("photo").removeAttribute("src");start()};
+$("retry").onclick=$("again").onclick=retake;
+$("prev").onclick=()=>{ym=new Date(ym.getFullYear(),ym.getMonth()-1,1);label()};
+$("next").onclick=()=>{ym=new Date(ym.getFullYear(),ym.getMonth()+1,1);label()};
+$("video").onloadedmetadata=layout;addEventListener("resize",layout);
+start();
+})();
+</script>
+</body></html>
