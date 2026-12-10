@@ -29,6 +29,15 @@ video{width:100%;height:100%;object-fit:contain}
 #notes{display:grid;grid-template-columns:repeat(auto-fill,minmax(96px,1fr));gap:10px}
 .note{background:var(--note);color:var(--noteink);padding:6px;text-align:center;font-weight:700;box-shadow:0 2px 4px #0004}
 .note img{width:100%;background:#fff}
+@media (orientation:landscape) and (max-height:600px){
+main{padding-block:4px;max-width:none}
+#shoot.live{display:grid;grid-template-columns:1fr 96px;grid-template-areas:"month month" "stage shutter";gap:6px;align-items:center}
+#shoot.live .month{grid-area:month}#shoot.live #stage{grid-area:stage;height:calc(100vh - 70px);height:calc(100dvh - 70px)}
+#shoot.live #shutter{grid-area:shutter;justify-self:center;width:88px;height:88px}
+#shoot.live #guide{display:none}#shoot.live video{object-fit:cover}
+.month button{min-height:48px;flex-basis:64px}.month p{font-size:20px}
+}
+#shutter:disabled{opacity:.4}
 </style>
 <main>
 <section id="shoot">
@@ -114,7 +123,14 @@ function findGrid(canvas,F,n){
     if(s>best.s)best={s,x,p};
   }
   let hit=0;
-  const xs=Array.from({length:n+1},(_,i)=>{const e=best.x+i*best.p,q=near(e,best.p*.18);if(q.v>.6){hit++;return q.at}return e});
+  const snap=Array.from({length:n+1},(_,i)=>{const q=near(best.x+i*best.p,best.p*.18);if(q.v>.6){hit++;return q.at}return null});
+  const known=snap.map((v,i)=>v===null?-1:i).filter(i=>i>=0);
+  const xs=snap.map((v,i)=>{
+    if(v!==null)return v;if(!known.length)return best.x+i*best.p;
+    const l=known.filter(k=>k<i).pop(),r=known.find(k=>k>i);
+    if(l!==undefined&&r!==undefined)return snap[l]+(snap[r]-snap[l])*(i-l)/(r-l);
+    const k=l??r;return snap[k]+(i-k)*best.p;
+  });
   // 2段目に書き込みがある日
   const t2=Math.round(band.line),u2=Math.round(band.next??band.line+(band.u-band.t));
   const changed=xs.slice(0,n).map((x,i)=>{
@@ -140,20 +156,25 @@ function frameSize(w){
 }
 function layout(){
   const st=$("stage"),v=$("video");if(st.hidden)return;
-  if(live){if(!v.videoWidth)return;frameSize(v.videoWidth*Math.min(st.clientWidth/v.videoWidth,st.clientHeight/v.videoHeight)*.96)}
+  if(live){if(!v.videoWidth)return;frameSize(Math.min(st.clientWidth,v.videoWidth*scaleOf())*.96);
+    if(innerHeight>innerWidth)$("guide").textContent="スマホを横向きにしてください";else $("guide").textContent="";}
   else frameSize(st.clientWidth*.94);
+}
+function scaleOf(){
+  const st=$("stage"),v=$("video"),fit=getComputedStyle(v).objectFit==="cover"?Math.max:Math.min;
+  return fit(st.clientWidth/v.videoWidth,st.clientHeight/v.videoHeight);
 }
 function view(name){for(const id of ["shoot","check","done"])$(id).hidden=id!==name;scrollTo(0,0)}
 function stop(){stream?.getTracks().forEach(t=>t.stop());stream=null}
 async function start(){
-  view("shoot");stop();live=false;
+  view("shoot");stop();live=false;$("shoot").classList.remove("live");$("shutter").disabled=false;
   for(const id of ["stage","video","photo","shutter","zoom","fit","take"])$(id).hidden=true;
   if(!window.claude&&navigator.mediaDevices?.getUserMedia){
     try{
       stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:"environment"},width:{ideal:3840},height:{ideal:2160}}});
-      live=true;$("stage").hidden=$("video").hidden=$("shutter").hidden=false;
+      live=true;$("shoot").classList.add("live");$("stage").hidden=$("video").hidden=$("shutter").hidden=false;
       $("video").srcObject=stream;await $("video").play();label();return;
-    }catch{stop();live=false;$("stage").hidden=$("video").hidden=$("shutter").hidden=true}
+    }catch{stop();live=false;$("shoot").classList.remove("live");$("stage").hidden=$("video").hidden=$("shutter").hidden=true}
   }
   $("take").hidden=false;label();
 }
@@ -208,9 +229,28 @@ $("fit").onclick=()=>{
   const st=$("stage"),w=st.clientWidth*.94,h=w/RATIO;
   cut($("photo"),((st.clientWidth-w)/2-pos.x)/pos.s,((st.clientHeight-h)/2-pos.y)/pos.s,w/pos.s,h/pos.s);
 };
-$("shutter").onclick=()=>{
+// 輪郭がくっきりしているほど大きい値
+function sharpness(src){
+  const c=document.createElement("canvas");c.width=1000;c.height=Math.max(3,Math.round(1000*src.height/src.width));
+  const g=c.getContext("2d",{willReadFrequently:true});g.drawImage(src,0,0,c.width,c.height);
+  const d=g.getImageData(0,0,c.width,c.height).data,w=c.width,at=i=>d[i*4+1];let sum=0;
+  for(let y=1;y<c.height-1;y++)for(let x=1;x<w-1;x++){const i=y*w+x,l=4*at(i)-at(i-1)-at(i+1)-at(i-w)-at(i+w);sum+=l*l}
+  return sum;
+}
+// 何枚か続けて撮り、いちばんブレの少ない1枚を使う
+$("shutter").onclick=async()=>{
   const v=$("video");if(!v.videoWidth)return;
-  const w=v.videoWidth*.96,h=w/RATIO;cut(v,(v.videoWidth-w)/2,(v.videoHeight-h)/2,w,h);
+  $("shutter").disabled=true;
+  const w=parseFloat($("frame").style.width)/scaleOf(),h=w/RATIO,mx=w/days(),my=h*.6;
+  let best=null,top=-1;
+  for(let i=0;i<10;i++){
+    const c=document.createElement("canvas");c.width=Math.round(w+2*mx);c.height=Math.round(h+2*my);
+    const g=c.getContext("2d");g.fillStyle="#fff";g.fillRect(0,0,c.width,c.height);
+    g.drawImage(v,(v.videoWidth-w)/2-mx,(v.videoHeight-h)/2-my,w+2*mx,h+2*my,0,0,c.width,c.height);
+    const q=sharpness(c);if(q>top){top=q;best=c}
+    await new Promise(r=>setTimeout(r,90));
+  }
+  cut(best,mx,my,w,h);
 };
 $("ok").onclick=()=>{
   const n=days(),{xs,top,bottom,top2,bottom2,changed}=grid;
